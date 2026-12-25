@@ -17,6 +17,7 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -122,6 +123,7 @@ impl TerminalHandle {
         let process = Arc::new(Process {
             pid: child.id(),
             child: Mutex::new(Some(child)),
+            stopping: AtomicBool::new(false),
         });
 
         start_pipe(
@@ -171,6 +173,8 @@ fn reset_signals() -> io::Result<()> {
 pub(in crate::service) struct Process {
     pid: u32,
     child: Mutex<Option<Child>>,
+    /// A client sent SIGTERM, so nothing in the group may outlive the grace.
+    stopping: AtomicBool,
 }
 
 impl Process {
@@ -180,8 +184,8 @@ impl Process {
 
     fn wait(&self, escalations: WaitGroup) -> io::Result<Exit> {
         let exit = wait_exit(self.pid);
-        // Like the old spawner, leave background processes alone on a signal
-        // death (no numeric code). Only a non-zero exit code stops them.
+        // Leave background processes alone on a signal death (no numeric code)
+        // that no client asked for. A non-zero exit code or a stop ends them.
         let failed = matches!(exit, Ok(Exit::Code(code)) if code != 0);
         let pgid = self.pid as libc::pid_t;
         if failed {
@@ -189,7 +193,10 @@ impl Process {
             unsafe { libc::killpg(pgid, libc::SIGTERM) };
         }
         self.reap();
-        if failed && unsafe { libc::killpg(pgid, 0) } == 0 {
+        // A stopped group already got SIGTERM, but its leader may have died
+        // of it while the others ignored it.
+        let stopping = self.stopping.load(Ordering::SeqCst);
+        if (failed || stopping) && unsafe { libc::killpg(pgid, 0) } == 0 {
             escalate(pgid, escalations);
         }
         exit
@@ -224,6 +231,10 @@ impl Process {
             return Ok(());
         }
         let pid = i32::try_from(self.pid).context("invalid pid")?;
+        // Before signalling, so the waiter sees it however fast the child dies.
+        if signal == libc::SIGTERM {
+            self.stopping.store(true, Ordering::SeqCst);
+        }
         // SAFETY: the unreaped child keeps its PID and group ID reserved.
         check_signal(unsafe { libc::killpg(pid, signal) }, self.pid)?;
         // Signal the child directly too, in case it moved to another group.

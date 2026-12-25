@@ -606,6 +606,22 @@ fn a_failed_commands_background_process_that_ignores_term_is_killed() {
 }
 
 #[test]
+fn a_stopped_commands_background_process_that_ignores_term_is_killed() {
+    let service = TerminalService::default();
+    // The sleeper inherits SIG_IGN; the leader takes SIGTERM's default again.
+    let (info, file) = start(
+        &service,
+        "trap '' TERM; sleep 30 >/dev/null 2>&1 & pid=$!; trap - TERM; echo $pid; wait",
+    );
+    let pid = first_line(&file).parse().unwrap();
+    service.signal(info.id, ProcessSignal::Term).unwrap();
+    let exit = service.wait(info.id).unwrap().recv().unwrap();
+    assert_eq!(exit.signal.as_deref(), Some("SIGTERM"));
+    wait_dead(pid, Duration::from_secs(5));
+    service.terminate(info.id).unwrap();
+}
+
+#[test]
 fn metadata_round_trips_and_is_capped() {
     let service = TerminalService::default();
     let file = TempPath::new("metadata");

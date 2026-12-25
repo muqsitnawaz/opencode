@@ -192,8 +192,11 @@ starts a pipe process: any command without a terminal. Both return
   On Unix a non-zero exit code sends SIGTERM to the process group before the
   waiter reaps the leader, then SIGKILL after three seconds if the group
   survives. A signal death has no numeric exit code and does not trigger this
-  cleanup. On Windows a non-zero exit terminates the job immediately. The
-  waiter clears kill-on-close and releases the job and process handles at exit.
+  cleanup. A process group that was sent SIGTERM through `signal` is the
+  exception: once its leader exits, however it exits, members still alive after
+  the same grace get SIGKILL. On Windows a non-zero exit terminates the job
+  immediately. The waiter clears kill-on-close and releases the job and process
+  handles at exit.
 - The finished record (including exit status, output path and metadata) stays
   listed until `terminate`. Its PID is historical metadata. `terminate` kills
   a running tree and removes its record; after exit it only removes the record.
