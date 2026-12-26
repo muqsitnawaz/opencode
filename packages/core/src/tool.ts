@@ -441,7 +441,8 @@ const layer = Layer.effect(
       // An automation's own call IDs, which are not nested under a permission parent, as for its other calls.
       callID?: Effect.Effect<Tool.CallID>,
     ): CodeModeTool.Durable => ({
-      start: Effect.fn("Tool.durable.start")(function* (name, tool, input, context) {
+      start: Effect.fn("Tool.durable.start")(function* (name, given, input, context) {
+        const tool = tools.get(name) ?? given
         // One nested call for the whole durable call: its start, wait and cancel all report the same ID, and it is
         // saved so a wait in another process keeps it.
         return yield* Effect.scoped(
@@ -501,7 +502,8 @@ const layer = Layer.effect(
           }),
         )
       }),
-      wait: Effect.fn("Tool.durable.wait")(function* (name, tool, data, context) {
+      wait: Effect.fn("Tool.durable.wait")(function* (name, given, data, context) {
+        const tool = tools.get(name) ?? given
         const stored = decodeSaved(data)
         if (Option.isNone(stored))
           return yield* new Tool.Error({ message: `Tool "${name}" cannot resume its durable call.` })
@@ -528,7 +530,8 @@ const layer = Layer.effect(
           }),
         )
       }),
-      cancel: Effect.fn("Tool.durable.cancel")(function* (name, tool, data, context) {
+      cancel: Effect.fn("Tool.durable.cancel")(function* (name, given, data, context) {
+        const tool = tools.get(name) ?? given
         const stored = decodeSaved(data)
         if (Option.isNone(stored)) return
         const record = stored.value
@@ -547,6 +550,14 @@ const layer = Layer.effect(
     }
     let catalogData: Data | undefined
     const catalogs = new Map<string, CachedCatalog>()
+    // A revision that registers every tool again with the same definitions (an MCP server re-attaching, a flag
+    // change) keeps its inventories: their identity keeps each warm Code Mode REPL on its runtime instead of
+    // re-serializing its state onto a new one, and saves rebuilding the prepared runtime and rendered catalog.
+    const syncCatalogs = (data: Data) => {
+      if (catalogData === data) return
+      catalogData = data
+      for (const [key, entry] of catalogs) if (!sameTools(entry.inventory, data)) catalogs.delete(key)
+    }
     const state = State.create<Data, Editor>({
       name: "tool",
       initial: () => ({
@@ -590,8 +601,7 @@ const layer = Layer.effect(
         },
       }),
       notify: (value) => {
-        catalogData = undefined
-        catalogs.clear()
+        syncCatalogs(value)
         return Effect.forEach(
           value.errors,
           ({ kind, name, namespace, error }) =>
@@ -622,10 +632,7 @@ const layer = Layer.effect(
           const codeModeEnabled = codeModeAvailable(policy)
           const mode = options?.mode ?? CodeModeTool.plain
           const data = state.get()
-          if (catalogData !== data) {
-            catalogData = data
-            catalogs.clear()
-          }
+          syncCatalogs(data)
           const hidden = options?.tools?.hidden
           const keepDirect = options?.tools?.direct
           const direct = new Map<string, Tool.Info>()
@@ -662,7 +669,10 @@ const layer = Layer.effect(
                 const tool = CodeModeTool.create({
                   inventory,
                   mode,
-                  executeTool: (name, item, input, context) => run(reachable, item, name, input, context, reachable),
+                  // A kept inventory's runtime holds the registrations it was built from; the call runs this
+                  // snapshot's, whose executor is current.
+                  executeTool: (name, item, input, context) =>
+                    run(reachable, reachable.get(name) ?? item, name, input, context, reachable),
                   permission,
                   services: options?.services,
                   api: options?.api,
@@ -746,7 +756,13 @@ const layer = Layer.effect(
                       }
                 const run = (ctx: Tool.Context) =>
                   (found
-                    ? executeTool(found.registration, found.id, event.input, { ...ctx, codemode: true }, reachable)
+                    ? executeTool(
+                        reachable.get(found.id) ?? found.registration,
+                        found.id,
+                        event.input,
+                        { ...ctx, codemode: true },
+                        reachable,
+                      )
                     : executeTool(codemode.tool, name, event.input, ctx, reachable)
                   ).pipe(
                     Effect.provideService(CodeModeSnapshots.Service, snapshots),
@@ -935,6 +951,43 @@ export const codeModeAvailable = (policy: PermissionPolicy.Policy) =>
   !PermissionPolicy.isActionDenied(policy, "execute")
 
 const CATALOG_CACHE_LIMIT = 32
+
+// What an inventory shows of a registration: its Code Mode and direct definitions and how a call of it runs.
+// Computed once per registration, since a reload registers every tool again as a new object.
+const fingerprints = new WeakMap<Tool.Info, string>()
+const fingerprint = (tool: Tool.Info) => {
+  const known = fingerprints.get(tool)
+  if (known !== undefined) return known
+  const codemode = tool.options?.codemode
+  const made = JSON.stringify([
+    definition(tool),
+    isRecord(codemode) ? [definition(tool, true), codemode.pinned] : codemode,
+    tool.options?.pinned,
+    CodeModeTool.codeModeIdempotent(tool),
+    Tool.durablePhases(tool.execute) !== undefined,
+  ])
+  fingerprints.set(tool, made)
+  return made
+}
+
+/** Whether `data` registers the tools and namespaces `inventory` was built from, as they were then. */
+function sameTools(inventory: CodeModeTool.Inventory, data: Data) {
+  const registry = inventory.registry
+  const namespaces = inventory.namespaces
+  if (registry === undefined || namespaces === undefined) return false
+  if (registry === data.tools && namespaces === data.namespaces) return true
+  if (registry.size !== data.tools.size || namespaces.size !== data.namespaces.size) return false
+  for (const [id, namespace] of data.namespaces) {
+    const known = namespaces.get(id)
+    if (known === undefined || known.name !== namespace.name || known.description !== namespace.description)
+      return false
+  }
+  for (const [id, tool] of data.tools) {
+    const known = registry.get(id)
+    if (known === undefined || (known !== tool && fingerprint(known) !== fingerprint(tool))) return false
+  }
+  return true
+}
 
 const formatSchemaIssue = SchemaIssue.makeFormatterDefault()
 

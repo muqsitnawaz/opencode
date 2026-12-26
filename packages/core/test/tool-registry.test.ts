@@ -320,6 +320,45 @@ describe("Tool", () => {
     }),
   )
 
+  it.effect("keeps the Code Mode inventory across a reload that registers the same tools again", () =>
+    Effect.gen(function* () {
+      const service = yield* Tool.Service
+      let text = "first"
+      let description = "Echo text"
+      yield* service.transform((editor) => editor.add({ ...constant(text), name: "echo", description }))
+      const run = (snapshot: Tool.Snapshot, id: string) =>
+        Effect.map(
+          snapshot.execute({
+            ...call("execute", id),
+            call: {
+              type: "tool-call",
+              id,
+              name: "execute",
+              input: { code: 'return (await tools.echo({ text: "x" })).text' },
+            },
+          }),
+          (result) => result.content,
+        )
+      const before = yield* service.snapshot()
+      expect(yield* run(before, "call-before")).toEqual([{ type: "text", text: "first" }])
+
+      // An MCP server re-attaching registers the same tools again as new objects.
+      text = "second"
+      yield* service.reload()
+      const after = yield* service.snapshot()
+      // The same inventory, so its prepared runtime and rendered catalog stay, and a warm REPL keeps its interpreter.
+      expect(after.codeModeCatalog).toBe(before.codeModeCatalog)
+      // A call still runs the current registration.
+      expect(yield* run(after, "call-after")).toEqual([{ type: "text", text: "second" }])
+
+      description = "Echo text again"
+      yield* service.reload()
+      const changed = yield* service.snapshot()
+      expect(changed.codeModeCatalog).not.toBe(before.codeModeCatalog)
+      expect(codeModeListings(changed.codeModeCatalog!).map((tool) => tool.line)[0]).toEndWith("// Echo text again")
+    }),
+  )
+
   it.effect("disposes overlays once and replays remaining transforms in order", () =>
     Effect.gen(function* () {
       const service = yield* Tool.Service
@@ -1069,7 +1108,7 @@ describe("Tool", () => {
       expect((yield* service.snapshot(deny(`t${limit + 1}`))).codeModeCatalog).toBe(extra.codeModeCatalog)
       expect((yield* service.snapshot(deny("t2"))).codeModeCatalog).not.toBe(snapshots[1].codeModeCatalog)
 
-      // Invalidates inside State.batch before notify runs, as well as on reload.
+      // Invalidates inside State.batch before notify runs; a reload that registers the same tools again keeps it.
       const beforeBatch = yield* service.snapshot(deny("t1"))
       yield* State.batch(
         Effect.gen(function* () {
@@ -1079,7 +1118,7 @@ describe("Tool", () => {
       )
       const afterBatch = yield* service.snapshot(deny("t1"))
       yield* service.reload()
-      expect((yield* service.snapshot(deny("t1"))).codeModeCatalog).not.toBe(afterBatch.codeModeCatalog)
+      expect((yield* service.snapshot(deny("t1"))).codeModeCatalog).toBe(afterBatch.codeModeCatalog)
     }),
   )
 
